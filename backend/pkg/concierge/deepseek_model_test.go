@@ -88,7 +88,8 @@ func TestDeepSeekChatCompletionsToolRoundTrip(t *testing.T) {
 	}
 	user := genai.NewContentFromText(prompt, genai.RoleUser)
 	var toolCall *genai.Content
-	for response, err := range m.GenerateContent(t.Context(), &model.LLMRequest{Contents: []*genai.Content{user}, Config: config}, false) {
+	request := &model.LLMRequest{Model: ModelName, Contents: []*genai.Content{user}, Config: config}
+	for response, err := range m.GenerateContent(t.Context(), request, false) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,6 +98,9 @@ func TestDeepSeekChatCompletionsToolRoundTrip(t *testing.T) {
 		}
 		toolCall = response.Content
 	}
+	if request.Model != ModelName {
+		t.Fatal("provider model selection must preserve the original workflow request")
+	}
 	if toolCall == nil || len(toolCall.Parts) != 1 || toolCall.Parts[0].FunctionCall == nil || toolCall.Parts[0].FunctionCall.Name != "get_menu" {
 		t.Fatal("model response did not yield the native function call")
 	}
@@ -104,7 +108,7 @@ func TestDeepSeekChatCompletionsToolRoundTrip(t *testing.T) {
 		ID: "menu-call-1", Name: "get_menu", Response: map[string]any{"item": "Tacos al Pastor", "price": 11.50},
 	}}}}
 	gotAnswer := false
-	for response, err := range m.GenerateContent(t.Context(), &model.LLMRequest{Contents: []*genai.Content{user, toolCall, toolResult}, Config: config}, false) {
+	for response, err := range m.GenerateContent(t.Context(), &model.LLMRequest{Model: ModelName, Contents: []*genai.Content{user, toolCall, toolResult}, Config: config}, false) {
 		if err != nil {
 			t.Fatal(err)
 		}

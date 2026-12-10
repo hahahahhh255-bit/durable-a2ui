@@ -99,7 +99,7 @@ async function main() {
     await page.getByRole('button',{name:'Send message'}).click({timeout:8000});
   };
   const card = (needle)=>page.locator('.chat-a2ui-surface').filter({hasText:needle}).last();
-  async function settle(start,expect,timeout=90000) {
+  async function settle(start,expect,timeout=Number(process.env.DURABLE_CAPTURE_TURN_MS ?? 90000)) {
     const end=Date.now()+timeout;
     while(Date.now()<end) {
       const incoming=browserEvents.slice(start).filter(x=>x.type==='sse' && x.eventName==='message');

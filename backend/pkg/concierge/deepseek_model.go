@@ -82,7 +82,11 @@ func (m *observedDeepSeekModel) GenerateContent(ctx context.Context, request *mo
 			log.Printf("deepseek_usage workflow=%q run=%q activity=%q attempt=%d model=%s response=%q status=%s elapsed_ms=%d usage_present=%t input=%d cached=%d output=%d total=%d tools=%q fallback=false",
 				workflowID, runID, activityID, attempt, deepSeekModel, completionID, status, time.Since(started).Milliseconds(), usage != nil, input, cached, output, total, tools)
 		}()
-		for response, err := range m.LLM.GenerateContent(ctx, request, stream) {
+		// ADK gives the request the Temporal model registry key. Chat
+		// Completions prioritizes that field over the client default.
+		providerRequest := *request
+		providerRequest.Model = m.LLM.Name()
+		for response, err := range m.LLM.GenerateContent(ctx, &providerRequest, stream) {
 			if err != nil {
 				status = "provider_error"
 				// SDK errors can hold request headers and response bodies. Only
