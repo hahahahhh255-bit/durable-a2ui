@@ -1,0 +1,252 @@
+name: A2UI normal workflow evidence
+on:
+  push:
+    branches: [research/concierge-baseline-20261211]
+    paths: ['.github/workflows/a2ui-normal-workflow-evidence.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  concierge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OFFLINE_MODE: 'true'
+      GOOGLE_API_KEY: ''
+      GEMINI_API_KEY: ''
+      GOOGLE_GENAI_USE_VERTEXAI: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b68bdc5cf4baf864f73e3f183ef9263704280d8f
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install browser and build the fixed application
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/concierge-source.txt
+          curl -fsSL --retry 3 'https://temporal.download/cli/archive/latest?platform=linux&arch=amd64' | tar -xz temporal
+          ./temporal --version | tee evidence/temporal-version.txt
+          mkdir -p backend/bin
+          go -C backend build -o bin/server ./cmd/server
+          go -C backend build -o bin/worker ./cmd/worker
+          npm --prefix frontend-react ci --ignore-scripts --no-audit --no-fund
+          npm install --no-save --ignore-scripts playwright@1.58.2
+          npx playwright install --with-deps chromium
+      - name: Compare native workflow events with browser state
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./temporal server start-dev --ip 127.0.0.1 --headless --log-level error > evidence/temporal.log 2>&1 &
+          temporal_pid=$!
+          trap 'kill "$temporal_pid" "${server_pid:-}" "${frontend_pid:-}" 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if ./temporal operator cluster health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          ./temporal operator cluster health
+          TEMPORAL_ADDRESS=127.0.0.1:7233 ./backend/bin/server > evidence/server.log 2>&1 &
+          server_pid=$!
+          npm --prefix frontend-react run dev -- --host 127.0.0.1 > evidence/frontend.log 2>&1 &
+          frontend_pid=$!
+          for i in $(seq 1 45); do
+            if curl -fsS http://localhost:8000/api/health | jq -e '.worker == true' >/dev/null && curl -fsS http://localhost:5173/ai-concierge >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://localhost:8000/api/health | jq -e '.worker == true'
+          cat > concierge-observation.mjs <<'JS'
+          import assert from "node:assert/strict";
+          import {writeFile} from "node:fs/promises";
+          import {chromium} from "playwright";
+          
+          const browser = await chromium.launch({headless:true});
+          const scenarios = [
+            {name:"cart-only-1", turns:["Order 2 Tacos al Pastor"], expectedMenu:false},
+            {name:"cart-only-2", turns:["Order 2 Tacos al Pastor"], expectedMenu:false},
+            {name:"menu-then-cart", turns:["Show me the menu", "Order 2 Tacos al Pastor"], expectedMenu:true},
+          ];
+          const results = [];
+          try {
+            for (const scenario of scenarios) {
+              const page = await browser.newPage();
+              await page.addInitScript(() => {
+                const NativeEventSource = window.EventSource;
+                window.workflowEvents = [];
+                window.EventSource = class extends NativeEventSource {
+                  constructor(url, options) {
+                    super(url, options);
+                    if (!String(url).includes("/api/concierge/")) return;
+                    this.addEventListener("message", event => {
+                      window.workflowEvents.push(JSON.parse(event.data));
+                    });
+                  }
+                };
+              });
+              await page.goto("http://localhost:5173/ai-concierge");
+              await page.getByRole("button",{name:"Start Chat"}).click();
+              const input = page.locator(".chat-input");
+              await input.waitFor();
+              for (const [index, turn] of scenario.turns.entries()) {
+                await input.fill(turn, {timeout:20000});
+                await input.press("Enter");
+                await page.waitForFunction(n => window.workflowEvents.some(
+                  event => event.updateDataModel?.value?.type === "turn_end" &&
+                           event.updateDataModel.value.turn === n
+                ), index + 1, {timeout:30000});
+                const expectedReply = turn.startsWith("Show") ? /Durable Eats.*menu/i : /durable server-side cart/i;
+                await page.locator(".chat-bubble.assistant:not(.streaming)").filter({hasText:expectedReply}).last().waitFor({timeout:15000});
+              }
+              const badges = await page.locator(".agent-pipeline-item").evaluateAll(items => items.map(item => ({
+                label:item.querySelector(".agent-node-label").textContent,
+                completed:!!item.querySelector(".completed-badge"),
+                active:!!item.querySelector(".agent-node.active"),
+              })));
+              const events = await page.evaluate(() => window.workflowEvents);
+              const traces = events.map(e => e.updateDataModel?.value).filter(v =>
+                ["agent_handoff","tool_call","turn_start","turn_end"].includes(v?.type));
+              const menuExecuted = traces.some(t => t.type === "agent_handoff" && t.agent.includes("Menu Advisor"));
+              const cartExecuted = traces.some(t => t.type === "agent_handoff" && t.agent.includes("Cart Manager"));
+              const menuBadge = badges.find(b => b.label.startsWith("Menu"));
+              const result = {name:scenario.name, turns:scenario.turns, menuExecuted, cartExecuted, menuBadge, badges, traces};
+              results.push(result);
+              console.log(JSON.stringify(result));
+              await writeFile("evidence/" + scenario.name + "-stream.json", JSON.stringify(events, null, 2));
+              await page.screenshot({path:"evidence/" + scenario.name + ".png", fullPage:true});
+              await page.close();
+            }
+            await writeFile("evidence/concierge-results.json", JSON.stringify(results, null, 2));
+            for (const [index, scenario] of scenarios.entries()) {
+              const result = results[index];
+              assert.equal(result.menuExecuted, scenario.expectedMenu, scenario.name + " execution");
+              assert.equal(result.cartExecuted, true, scenario.name + " cart");
+              assert.equal(result.menuBadge.completed, true, scenario.name + " menu badge");
+            }
+          } finally {
+            await browser.close();
+          }
+          JS
+          node concierge-observation.mjs | tee evidence/concierge-observation.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: concierge-normal-workflow-evidence
+          path: evidence/
+          retention-days: 14
+  travel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Dheeraj-Nalapat/a2ui-learning
+          ref: 135d462662fd4bc40b66fd37fd4de4e327e40632
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+      - name: Trace the original ADK handoff with offline model responses
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/travel-source.txt
+          cd backend
+          uv sync --frozen --python 3.12
+          cat > observe_handoff.py <<'PY'
+          import json
+          from pathlib import Path
+          from importlib.metadata import version
+          from uuid import uuid4
+          
+          from fastapi.testclient import TestClient
+          from google.adk.models.base_llm import BaseLlm
+          from google.adk.models.llm_response import LlmResponse
+          from google.genai import types
+          from pydantic import PrivateAttr
+          
+          from main import app
+          from agent import travel_agent
+          from itinerary_agent import itinerary_agent
+          
+          fixture = "[\n" + Path("a2ui_schema.py").read_text().split("Example: Multi-day itinerary", 1)[1].split("[\n", 1)[1].split("\n]", 1)[0] + "\n]"
+          surface_id = json.loads(fixture)[0]["createSurface"]["surfaceId"]
+          
+          class OfflineModel(BaseLlm):
+              model: str = "offline-deterministic"
+              role: str
+              _requests: list = PrivateAttr(default_factory=list)
+              _emit: bool = PrivateAttr(default=True)
+          
+              async def generate_content_async(self, llm_request, stream=False):
+                  parts = [part for content in llm_request.contents for part in content.parts or []]
+                  calls = []
+                  for part in parts:
+                      if part.function_call and part.function_call.name == "emit_ui":
+                          calls.append(part.function_call.args.get("messages_json"))
+                  self._requests.append({
+                      "agent": self.role,
+                      "emit_ui_calls_in_request": calls,
+                      "function_responses": [p.function_response.name for p in parts if p.function_response],
+                  })
+                  if self.role == "JapanTravelAgent":
+                      if len(self._requests) == 1:
+                          part = types.Part.from_function_call(name="transfer_to_agent", args={"agent_name": "ItineraryPlannerAgent"})
+                      else:
+                          part = types.Part.from_text(text="I can now help with booking options when you are ready.")
+                  elif self._emit and len(self._requests) == 1:
+                      part = types.Part.from_function_call(name="emit_ui", args={"messages_json": fixture})
+                  else:
+                      part = types.Part.from_function_call(name="transfer_to_agent", args={"agent_name": "JapanTravelAgent"})
+                  yield LlmResponse(content=types.Content(role="model", parts=[part]))
+          
+          def run(label, emit):
+              root = OfflineModel(role="JapanTravelAgent")
+              child = OfflineModel(role="ItineraryPlannerAgent")
+              child._emit = emit
+              travel_agent.model = root
+              itinerary_agent.model = child
+              request = {
+                  "threadId": str(uuid4()), "runId": str(uuid4()), "state": {},
+                  "messages": [{"id": str(uuid4()), "role": "user",
+                                "content": "Plan a two-day Japan itinerary in Tokyo, then return to the travel assistant for booking options. Please do not make any bookings."}],
+                  "tools": [], "context": [], "forwardedProps": {},
+              }
+              with TestClient(app) as client:
+                  response = client.post("/agent", json=request, headers={"Accept": "text/event-stream"})
+              response.raise_for_status()
+              Path("../evidence/travel-" + label + ".sse").write_text(response.text)
+              result = {"case": label, "surface_id": surface_id, "root_requests": root._requests,
+                        "child_requests": child._requests, "http": response.status_code}
+              print(json.dumps(result | {"root_requests": [{k: len(v) if k == "emit_ui_calls_in_request" else v for k, v in req.items()} for req in root._requests]}, ensure_ascii=False), flush=True)
+              assert len(root._requests) >= 2, "Root did not run after the child handoff"
+              assert len(child._requests) >= 1, "Child agent did not run"
+              assert not root._requests[0]["emit_ui_calls_in_request"], "Fresh root request already had a create record"
+              seen = [
+                  obj["createSurface"]["surfaceId"]
+                  for req in root._requests[1:] for raw in req["emit_ui_calls_in_request"]
+                  if isinstance(raw, str) for obj in json.loads(raw) if "createSurface" in obj
+              ]
+              result["surface_ids_in_returning_root_request"] = seen
+              return result
+          
+          results = [run("normal-1", True), run("normal-2", True), run("omit-ui-control", False)]
+          data = {"google_adk": version("google-adk"), "ag_ui_adk": version("ag-ui-adk"), "runs": results}
+          Path("../evidence/travel-results.json").write_text(json.dumps(data, indent=2, ensure_ascii=False))
+          for result in results:
+              print(result["case"], result["surface_ids_in_returning_root_request"], flush=True)
+          assert all(surface_id in r["surface_ids_in_returning_root_request"] for r in results[:2])
+          assert not results[-1]["surface_ids_in_returning_root_request"]
+          PY
+          uv run --frozen --python 3.12 python observe_handoff.py 2>&1 | tee ../evidence/travel-observation.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: travel-normal-handoff-evidence
+          path: evidence/
+          retention-days: 14
