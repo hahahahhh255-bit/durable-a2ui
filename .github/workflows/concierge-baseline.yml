@@ -1,0 +1,43 @@
+name: Concierge offline baseline
+on:
+  push:
+    branches: [research/concierge-baseline-20261211]
+    paths: ['.github/workflows/concierge-baseline.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OFFLINE_MODE: 'true'
+      GOOGLE_API_KEY: ''
+      GEMINI_API_KEY: ''
+      GOOGLE_GENAI_USE_VERTEXAI: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b68bdc5cf4baf864f73e3f183ef9263704280d8f
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - name: Record environment and run native offline baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | tee evidence/source-commit.txt
+          go version | tee evidence/go-version.txt
+          cd backend
+          time go test ./pkg/concierge -run '^TestConciergeWorkflowFullPipelineWithGuardrailAndChildWorkflow$' -count=1 -v 2>&1 | tee ../evidence/baseline-test.log
+      - name: Archive baseline evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: concierge-baseline-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
