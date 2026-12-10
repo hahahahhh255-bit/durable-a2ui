@@ -1,0 +1,161 @@
+name: Concierge offline browser smoke
+on:
+  push:
+    branches: [research/concierge-baseline-20261211]
+    paths: ['.github/workflows/concierge-browser-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OFFLINE_MODE: 'true'
+      GOOGLE_API_KEY: ''
+      GEMINI_API_KEY: ''
+      GOOGLE_GENAI_USE_VERTEXAI: 'false'
+      PUBLIC_URL: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b68bdc5cf4baf864f73e3f183ef9263704280d8f
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare fixed offline demo
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence "$RUNNER_TEMP/temporal-bin" "$RUNNER_TEMP/browser-smoke"
+          git rev-parse HEAD > evidence/source-commit.txt
+          go version > evidence/go-version.txt
+          node --version > evidence/node-version.txt
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 'https://temporal.download/cli/archive/1.10.1?platform=linux&arch=amd64' -o "$RUNNER_TEMP/temporal.tar.gz"
+          tar -xzf "$RUNNER_TEMP/temporal.tar.gz" -C "$RUNNER_TEMP/temporal-bin"
+          "$RUNNER_TEMP/temporal-bin/temporal" --version | tee evidence/temporal-version.txt
+          echo "$RUNNER_TEMP/temporal-bin" >> "$GITHUB_PATH"
+          make build
+          npm --prefix frontend-react ci
+          npm install --prefix "$RUNNER_TEMP/browser-smoke" --no-save --no-package-lock playwright@1.51.1
+          "$RUNNER_TEMP/browser-smoke/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Run ordinary local restaurant demo in Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          export EVIDENCE_DIR="$ROOT/evidence"
+          PIDS=()
+          cleanup() {
+            for p in "$@"; do if [ "$p" -gt 0 ]; then kill "$p" 2>/dev/null || true; fi; done
+          }
+          trap 'cleanup "$TEMP_PID" "$A2A_PID" "$BFF_PID" "$UI_PID"' EXIT
+          TEMP_PID=0; A2A_PID=0; BFF_PID=0; UI_PID=0
+          temporal server start-dev --ip 127.0.0.1 --log-level error > evidence/temporal.log 2>&1 &
+          TEMP_PID=$!
+          for i in $(seq 1 60); do
+            if (echo > /dev/tcp/127.0.0.1/7233) 2>/dev/null; then break; fi
+            sleep 1
+          done
+          (cd backend && exec ./bin/a2aservers) > evidence/a2a.log 2>&1 &
+          A2A_PID=$!
+          (cd backend && exec ./bin/server) > evidence/server.log 2>&1 &
+          BFF_PID=$!
+          (cd frontend-react && exec npm run dev -- --host 127.0.0.1) > evidence/frontend.log 2>&1 &
+          UI_PID=$!
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/api/health >/dev/null 2>&1 && curl -fsS http://127.0.0.1:5173/ai-concierge >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8000/api/health > evidence/health.json
+          curl -fsS http://127.0.0.1:5173/ai-concierge >/dev/null
+          cat > "$RUNNER_TEMP/browser-smoke/smoke.cjs" <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { chromium } = require('playwright');
+          const dir = process.env.EVIDENCE_DIR;
+          const result = {mode:'offline', fixture:'fictional customer', steps:[], errors:[]};
+          async function main() {
+            let browser, page;
+            try {
+              browser = await chromium.launch({headless:true});
+              const context = await browser.newContext({viewport:{width:1440,height:1000}});
+              await context.route('**/*', async route => {
+                const u = new URL(route.request().url());
+                if (['127.0.0.1','localhost'].includes(u.hostname) || ['data:','blob:','about:'].includes(u.protocol)) await route.continue();
+                else await route.abort();
+              });
+              page = await context.newPage();
+              page.setDefaultTimeout(25000);
+              page.on('pageerror', e => result.errors.push(e.message));
+              const snapshot = async label => {
+                const text = await page.locator('body').innerText();
+                const surfaces = await page.locator('.chat-a2ui-surface').count();
+                fs.writeFileSync(path.join(dir,label+'.txt'),text);
+                await page.screenshot({path:path.join(dir,label+'.png'),fullPage:true});
+                result.steps.push({label,surfaces});
+                console.log('Captured normal UI stage:', label, 'visible A2UI containers:', surfaces);
+              };
+              await page.goto('http://127.0.0.1:5173/ai-concierge');
+              await page.getByPlaceholder('Enter your name').fill('Demo Customer');
+              await page.getByRole('button',{name:'Start Chat'}).click();
+              const input=page.getByPlaceholder('Type a message…');
+              await input.waitFor({state:'visible'});
+              await page.waitForFunction(() => {
+                const el=document.querySelector('.chat-input'); return el && !el.disabled;
+              });
+              await snapshot('00-start');
+              async function send(label,message) {
+                const before=await page.locator('.chat-bubble.assistant').count();
+                await input.fill(message);
+                await page.getByRole('button',{name:'Send message'}).click();
+                await page.waitForFunction(n => {
+                  const xs=Array.from(document.querySelectorAll('.chat-bubble.assistant'));
+                  return xs.length>n && xs[xs.length-1].textContent.trim() && !xs[xs.length-1].classList.contains('streaming') && !document.querySelector('.chat-typing');
+                },before,{timeout:40000});
+                await page.waitForTimeout(1000);
+                await snapshot(label);
+              }
+              await send('01-menu','Show me the menu');
+              await send('02-cart','Order 2 Tacos al Pastor');
+              const confirm=page.getByRole('button',{name:/Confirm Order/i}).first();
+              if (await confirm.isVisible() && await confirm.isEnabled()) {
+                const before=await page.locator('.chat-bubble.assistant').count();
+                await confirm.click();
+                await page.waitForFunction(n => {
+                  const xs=Array.from(document.querySelectorAll('.chat-bubble.assistant'));
+                  return xs.length>n && xs[xs.length-1].textContent.trim() && !xs[xs.length-1].classList.contains('streaming') && !document.querySelector('.chat-typing');
+                },before,{timeout:40000});
+                await page.waitForTimeout(1000);
+                await snapshot('03-confirm-button');
+              } else {
+                await send('03-confirm-message','Confirm my order!');
+              }
+              result.completed=true;
+            } catch(e) {
+              result.completed=false;
+              result.failure=String(e);
+              if(page) await page.screenshot({path:path.join(dir,'last-state.png'),fullPage:true}).catch(()=>{});
+              throw e;
+            } finally {
+              fs.writeFileSync(path.join(dir,'smoke-summary.json'),JSON.stringify(result,null,2));
+              console.log('SMOKE_SUMMARY', JSON.stringify(result));
+              if(browser) await browser.close();
+            }
+          }
+          main().catch(e=>{console.error(e); process.exitCode=1;});
+          NODE
+          node "$RUNNER_TEMP/browser-smoke/smoke.cjs"
+      - name: Archive normal functional evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: concierge-browser-smoke-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
