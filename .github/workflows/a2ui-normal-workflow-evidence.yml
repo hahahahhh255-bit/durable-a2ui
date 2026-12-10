@@ -159,6 +159,7 @@ jobs:
           cd backend
           uv sync --frozen --python 3.12
           cat > observe_handoff.py <<'PY'
+          import ast
           import json
           from pathlib import Path
           from importlib.metadata import version
@@ -193,9 +194,12 @@ jobs:
                       if part.function_call and part.function_call.name == "emit_ui":
                           calls.append(part.function_call.args.get("messages_json"))
                   requests = requests_by_agent.setdefault(self.role, [])
+                  quoted_prefix = "[ItineraryPlannerAgent] called tool `emit_ui` with parameters: "
+                  quotes = [p.text for p in parts if p.text and p.text.startswith(quoted_prefix)]
                   requests.append({
                       "agent": self.role,
                       "emit_ui_calls_in_request": calls,
+                      "quoted_emit_ui_context": quotes,
                       "function_responses": [p.function_response.name for p in parts if p.function_response],
                   })
                   if self.role == "JapanTravelAgent":
@@ -235,12 +239,20 @@ jobs:
               assert len(root_requests) >= 2, "Root did not run after the child handoff"
               assert len(child_requests) >= 1, "Child agent did not run"
               assert not root_requests[0]["emit_ui_calls_in_request"], "Fresh root request already had a create record"
+              assert not root_requests[0]["quoted_emit_ui_context"], "Fresh root request had quoted history"
+              quoted_args = [
+                  ast.literal_eval(text.split(" with parameters: ", 1)[1])
+                  for req in root_requests[1:] for text in req["quoted_emit_ui_context"]
+              ]
               seen = [
                   obj["createSurface"]["surfaceId"]
-                  for req in root_requests[1:] for raw in req["emit_ui_calls_in_request"]
-                  if isinstance(raw, str) for obj in json.loads(raw) if "createSurface" in obj
+                  for args in quoted_args for obj in json.loads(args["messages_json"])
+                  if "createSurface" in obj
               ]
               result["surface_ids_in_returning_root_request"] = seen
+              result["payload_matches_source_fixture"] = any(
+                  json.loads(args["messages_json"]) == messages for args in quoted_args
+              )
               return result
           
           results = [run("normal-1", True), run("normal-2", True), run("omit-ui-control", False)]
@@ -248,7 +260,8 @@ jobs:
           Path("../evidence/travel-results.json").write_text(json.dumps(data, indent=2, ensure_ascii=False))
           for result in results:
               print(result["case"], result["surface_ids_in_returning_root_request"], flush=True)
-          assert all(surface_id in r["surface_ids_in_returning_root_request"] for r in results[:2])
+          assert all(surface_id in r["surface_ids_in_returning_root_request"] and
+                     r["payload_matches_source_fixture"] for r in results[:2])
           assert not results[-1]["surface_ids_in_returning_root_request"]
           PY
           uv run --frozen --python 3.12 python observe_handoff.py 2>&1 | tee ../evidence/travel-observation.log
