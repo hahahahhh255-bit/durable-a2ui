@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"iter"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,7 +15,6 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
@@ -247,60 +245,8 @@ func CreateConciergeAgent(hooks *WorkflowToolHooks) (agent.Agent, error) {
 	return root, nil
 }
 
-// ---------------------------------------------------------------------------
-// Resilient Model Factory (Live Gemini + Deterministic Multi-Agent Fallback)
-// ---------------------------------------------------------------------------
-
-func NewResilientModelFactory() googleadk.ModelFactory {
-	return func(ctx context.Context, name string) (model.LLM, error) {
-		fallback := &demoResilientLLM{name: name}
-		apiKey := os.Getenv("GOOGLE_API_KEY")
-		if apiKey == "" {
-			apiKey = os.Getenv("GEMINI_API_KEY")
-		}
-		useVertex := strings.EqualFold(os.Getenv("GOOGLE_GENAI_USE_VERTEXAI"), "true")
-		if (apiKey != "" || useVertex) && strings.ToLower(os.Getenv("OFFLINE_MODE")) != "true" {
-			live, err := gemini.NewModel(ctx, name, nil)
-			if err == nil {
-				return &hybridLLM{name: name, live: live, fallback: fallback}, nil
-			}
-		}
-		return fallback, nil
-	}
-}
-
-type hybridLLM struct {
-	name     string
-	live     model.LLM
-	fallback model.LLM
-}
-
-func (h *hybridLLM) Name() string { return h.name }
-
-func (h *hybridLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
-	return func(yield func(*model.LLMResponse, error) bool) {
-		var emitted bool
-		for resp, err := range h.live.GenerateContent(ctx, req, stream) {
-			if err != nil {
-				if !emitted {
-					for fResp, fErr := range h.fallback.GenerateContent(ctx, req, stream) {
-						if !yield(fResp, fErr) {
-							return
-						}
-					}
-				}
-				return
-			}
-			emitted = true
-			if !yield(resp, nil) {
-				return
-			}
-		}
-	}
-}
-
 // demoResilientLLM drives the exact 4-agent ADK handoff + A2A + A2UI + Guardrail + HITL pipeline
-// deterministically so the conference demo works 100% offline or without API keys.
+// deterministically in explicit offline mode.
 type demoResilientLLM struct {
 	name string
 }
